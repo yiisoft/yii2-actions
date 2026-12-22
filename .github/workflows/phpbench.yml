@@ -1,0 +1,205 @@
+permissions:
+  contents: read
+
+name: phpbench
+
+on:
+  workflow_call:
+    inputs:
+      artifact-name:
+        description: Name of the uploaded results artifact, suffixed with the PHP version and the runner OS.
+        default: phpbench-results
+        required: false
+        type: string
+      artifact-retention-days:
+        description: Retention period in days for the uploaded results artifact.
+        default: 5
+        required: false
+        type: number
+      composer-command:
+        description: Composer command (install or update) to run.
+        default: update
+        required: false
+        type: string
+      composer-flags:
+        description: Additional composer flags
+        default: >-
+          --prefer-dist
+          --no-interaction
+          --no-progress
+          --optimize-autoloader
+          --ansi
+        required: false
+        type: string
+      composer-root-version:
+        description: Root package version to use (COMPOSER_ROOT_VERSION).
+        default:
+        required: false
+        type: string
+      composer-version:
+        description: Composer version to use.
+        default:
+        required: false
+        type: string
+      concurrency-group:
+        description: Concurrency group name.
+        default: ${{ github.workflow }}-${{ github.ref }}
+        required: false
+        type: string
+      enable-concurrency:
+        description: Enable concurrency.
+        default: true
+        required: false
+        type: boolean
+      extensions:
+        description: List of extensions to PHP.
+        default:
+        required: false
+        type: string
+      hook:
+        description: Command to run after the dependencies are installed, before the base commit is checked out.
+        default:
+        required: false
+        type: string
+      ignore-platform-reqs:
+        description: Whether to add --ignore-platform-reqs to composer command.
+        default: false
+        required: false
+        type: boolean
+      ignore-platform-reqs-php-version:
+        description: PHP versions as a JSON array string '["8.5"]' to add --ignore-platform-reqs to composer command.
+        default: '[]'
+        required: false
+        type: string
+      os:
+        description: OS runner as a JSON array string '["ubuntu-latest"]'; a fixed image such as '["ubuntu-24.04"]' keeps the timings of different runs comparable.
+        default: '["ubuntu-latest"]'
+        required: false
+        type: string
+      php-ini-values:
+        description: Initial values for PHP configuration.
+        default: date.timezone='UTC'
+        required: false
+        type: string
+      php-version:
+        description: PHP versions as a JSON array string '["8.5"]'; each version measures both commits in its own job.
+        default: '["8.5"]'
+        required: false
+        type: string
+      phpbench-additional-args:
+        description: Additional `phpbench run` arguments for both runs, separated by whitespace; each word is passed as one argument.
+        default: ""
+        required: false
+        type: string
+      phpbench-assertions:
+        description: Assertions for the head run, one per line, each passed with `--assert`; they replace the assertions of the benchmarks, and empty keeps those.
+        default: |
+          mode(variant.time.avg) <= mode(baseline.time.avg) +/- 20%
+          mode(variant.mem.peak) <= mode(baseline.mem.peak) +/- 10%
+        required: false
+        type: string
+      phpbench-benchmark-paths:
+        description: Paths copied from the head commit onto the base commit before the base run, separated by whitespace; the configuration file is always copied.
+        default: benchmarks
+        required: false
+        type: string
+      phpbench-configuration:
+        description: PHPBench configuration file, passed with `--config`.
+        default: phpbench.json
+        required: false
+        type: string
+      phpbench-fail-on-assertion:
+        description: Whether a failed assertion fails the job; wall time on shared runners varies, so by default a failed assertion is only a warning.
+        default: false
+        required: false
+        type: boolean
+      phpbench-path:
+        description: Path to the PHPBench executable.
+        default: vendor/bin/phpbench
+        required: false
+        type: string
+      phpbench-report:
+        description: PHPBench report of both runs, passed with `--report`; the head run adds the difference from the base run.
+        default: aggregate
+        required: false
+        type: string
+      tools:
+        description: Tools to test, separated by comma.
+        default:
+        required: false
+        type: string
+
+    secrets:
+      AUTH_TOKEN:
+        description: GitHub token.
+        required: false
+
+jobs:
+  phpbench:
+    name: PHP ${{ matrix.php-version }}-${{ matrix.os }}
+    permissions:
+      contents: read
+
+    concurrency:
+      group: ${{ inputs.enable-concurrency && format('phpbench-{0}-{1}-{2}', matrix.os, matrix.php-version, inputs.concurrency-group) || format('phpbench-{0}-{1}-{2}-{3}', matrix.os, matrix.php-version, inputs.concurrency-group, github.run_id) }}
+      cancel-in-progress: ${{ inputs.enable-concurrency }}
+
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJson(inputs.os) }}
+        php-version: ${{ fromJson(inputs.php-version) }}
+
+    steps:
+
+      - name: Checkout.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Setup PHP Environment.
+        uses: yiisoft/yii2-actions/actions/php-setup@master
+        with:
+          auth-token: ${{ secrets.AUTH_TOKEN }}
+          composer-command: ${{ inputs.composer-command }}
+          composer-flags: ${{ inputs.composer-flags }}
+          composer-root-version: ${{ inputs.composer-root-version }}
+          composer-version: ${{ inputs.composer-version }}
+          coverage-driver: none
+          extensions: ${{ inputs.extensions }}
+          ignore-platform-reqs: ${{ inputs.ignore-platform-reqs }}
+          ignore-platform-reqs-php-version: ${{ inputs.ignore-platform-reqs-php-version }}
+          ini-values: ${{ inputs.php-ini-values }}
+          php-version: ${{ matrix.php-version }}
+          tools: ${{ inputs.tools }}
+
+      - name: Run hook.
+        if: inputs.hook != ''
+        run: bash -euo pipefail -c "$HOOK"
+        shell: bash
+        env:
+          HOOK: ${{ inputs.hook }}
+
+      - name: Run PHPBench on the base and head commits.
+        uses: yiisoft/yii2-actions/actions/phpbench@master
+        with:
+          additional-args: ${{ inputs.phpbench-additional-args }}
+          assertions: ${{ inputs.phpbench-assertions }}
+          benchmark-paths: ${{ inputs.phpbench-benchmark-paths }}
+          configuration: ${{ inputs.phpbench-configuration }}
+          fail-on-assertion: ${{ inputs.phpbench-fail-on-assertion }}
+          path: ${{ inputs.phpbench-path }}
+          report: ${{ inputs.phpbench-report }}
+          results-path: ${{ runner.temp }}/phpbench
+
+      - name: Upload PHPBench results.
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          if-no-files-found: warn
+          name: ${{ format('{0}-{1}-{2}', inputs.artifact-name, matrix.php-version, matrix.os) }}
+          path: ${{ runner.temp }}/phpbench
+          retention-days: ${{ inputs.artifact-retention-days }}
