@@ -178,7 +178,7 @@ function status(array $case): array
 
 /**
  * The benchmark as PHPBench's aggregate report shows it, by the short class name unless two classes share it, then the
- * subject and the parameter set, numbered when a subject repeats it.
+ * subject and the parameter set, with its revolutions and warmup when a subject repeats it.
  *
  * @param array<string, array<string, mixed>> $cases
  *
@@ -192,11 +192,19 @@ function displayNames(array $cases): array
         $classes[shortClass($case['class'])][$case['class']] = true;
     }
 
+    $variants = [];
+
+    foreach ($cases as $case) {
+        $subject = implode("\0", [$case['class'], $case['subject'], $case['set']]);
+        $variants[$subject] = ($variants[$subject] ?? 0) + 1;
+    }
+
     $names = [];
 
     foreach ($cases as $key => $case) {
         $class = count($classes[shortClass($case['class'])]) > 1 ? $case['class'] : shortClass($case['class']);
-        $set = $case['set'] . ($case['occurrence'] > 1 ? ' #' . $case['occurrence'] : '');
+        $repeated = $variants[implode("\0", [$case['class'], $case['subject'], $case['set']])] > 1;
+        $set = $case['set'] . ($repeated ? ' (revs ' . $case['revs'] . ', warmup ' . $case['warmup'] . ')' : '');
         $names[$key] = [
             '<code>' . escapeText($class, MAX_NAME_LENGTH) . '</code>',
             '<code>' . escapeText($case['subject'], MAX_NAME_LENGTH) . '</code>',
@@ -249,7 +257,7 @@ function table(array $header, array $rows, int $textColumns): string
 }
 
 /**
- * Reads the variants of a results file by benchmark class, subject, parameter set and its occurrence in the subject.
+ * Reads the variants of a results file by benchmark class, subject, parameter set, revolutions and warmup.
  *
  * @return array<string, array<string, mixed>>
  */
@@ -281,11 +289,17 @@ function readResults(string $file): array
 
         foreach ($xpath->query('subject', $benchmark) as $subject) {
             $name = $subject->getAttribute('name');
-            $occurrences = [];
+            $repetitions = [];
 
             foreach ($xpath->query('variant', $subject) as $variant) {
                 $set = $xpath->evaluate('string(parameter-set/@name)', $variant);
-                $occurrence = $occurrences[$set] = ($occurrences[$set] ?? 0) + 1;
+                $revs = $variant->getAttribute('revs');
+                $warmup = $variant->getAttribute('warmup');
+
+                // PHPBench builds one variant for each parameter set, number of revolutions and warmup, so these three
+                // identify it in both files; its position does not, because failed variants are removed from the base.
+                $identity = implode("\0", [$set, $revs, $warmup]);
+                $repetition = $repetitions[$identity] = ($repetitions[$identity] ?? 0) + 1;
                 $mode = $xpath->evaluate('string(stats/@mode)', $variant);
                 $memory = null;
 
@@ -295,17 +309,18 @@ function readResults(string $file): array
 
                 $unit = $variant->getAttribute('output-time-unit');
                 $precision = $variant->getAttribute('output-time-precision');
-                $results[implode("\0", [$class, $name, $set, $occurrence])] = [
+                $results[implode("\0", [$class, $name, $identity, $repetition])] = [
                     'class' => $class,
                     'errors' => $xpath->query('errors/error', $variant)->length > 0,
                     'failures' => $xpath->query('failures/failure', $variant)->length,
                     'memory' => $memory,
                     'mode' => is_numeric($mode) ? (float) $mode : null,
-                    'occurrence' => $occurrence,
                     'precision' => preg_match('/^\d+$/', $precision) === 1 ? min((int) $precision, 6) : 3,
+                    'revs' => $revs,
                     'set' => $set,
                     'subject' => $name,
                     'unit' => isset(TIME_UNITS[$unit]) ? $unit : 'microseconds',
+                    'warmup' => $warmup,
                 ];
             }
         }

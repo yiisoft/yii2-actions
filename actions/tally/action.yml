@@ -90,6 +90,19 @@ runs:
           echo "head=$head"
         } >> "$GITHUB_OUTPUT"
 
+    - name: Remove the results of an earlier run.
+      shell: bash
+      env:
+        RESULTS_PATH: ${{ inputs.results-path }}
+      run: |
+        set -euo pipefail
+
+        results="${RESULTS_PATH:-$RUNNER_TEMP/tally}"
+
+        # A results path that is reused, by a later call in the same job or on a runner that keeps its files, would
+        # otherwise add the cases of the earlier run to this comparison.
+        rm -rf -- "$results/base" "$results/head" "$results/report.txt"
+
     - name: Check out the base commit with the head benchmarks.
       shell: bash
       if: steps.commits.outputs.base != ''
@@ -102,7 +115,10 @@ runs:
         set -euo pipefail
 
         # Paths are whitespace-separated; the configuration file is always copied.
-        read -r -a paths <<< "${BENCHMARK_PATHS//[$'\r\n']/ } ${CONFIG_INPUT:-tally.php}"
+        read -r -a paths <<< "${BENCHMARK_PATHS//[$'\r\n']/ }"
+
+        # The configuration file is one path, also when its name has spaces.
+        paths+=("${CONFIG_INPUT:-tally.php}")
 
         # Workflow command messages encode `%` as `%25`.
         for path in "${paths[@]}"; do
@@ -152,14 +168,16 @@ runs:
           exit "$status"
         fi
 
+    # Runs also after a failed base run, so later steps of the caller never see the base commit checked out.
     - name: Check out the head commit.
       shell: bash
-      if: steps.commits.outputs.base != ''
+      if: ${{ always() && steps.commits.outputs.base != '' }}
       env:
         HEAD_SHA: ${{ steps.commits.outputs.head }}
       run: git -c advice.detachedHead=false checkout --quiet --force --detach "$HEAD_SHA"
 
     - name: Use the base results as the expected numbers.
+      id: accept
       shell: bash
       if: steps.commits.outputs.base != ''
       env:
@@ -206,6 +224,25 @@ runs:
         # In GitHub Actions, Tally writes the comparison to the job summary and annotates the changed benchmarks. The
         # console report is kept for the next step, which reads the allowed difference from it.
         "$PATH_INPUT" "${args[@]}" 2>&1 | tee "$results/report.txt"
+
+    # `tally accept` rewrote the expected numbers in the benchmark files; later steps of the caller get the committed
+    # ones back, also when the head run failed.
+    - name: Restore the benchmark files of the head commit.
+      shell: bash
+      if: ${{ always() && (steps.accept.outcome == 'success' || steps.accept.outcome == 'failure') }}
+      env:
+        BENCHMARK_PATHS: ${{ inputs.benchmark-paths }}
+        CONFIG_INPUT: ${{ inputs.configuration }}
+        HEAD_SHA: ${{ steps.commits.outputs.head }}
+      run: |
+        set -euo pipefail
+
+        read -r -a paths <<< "${BENCHMARK_PATHS//[$'\r\n']/ }"
+
+        # The configuration file is one path, also when its name has spaces.
+        paths+=("${CONFIG_INPUT:-tally.php}")
+
+        git --literal-pathspecs restore --source="$HEAD_SHA" --worktree -- "${paths[@]}"
 
     - name: Write the base and head counts to the job summary.
       shell: bash
