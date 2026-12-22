@@ -178,7 +178,8 @@ function status(array $case): array
 
 /**
  * The benchmark as PHPBench's aggregate report shows it, by the short class name unless two classes share it, then the
- * subject and the parameter set, with its revolutions and warmup when a subject repeats it.
+ * subject and the parameter set, with its revolutions and warmup when a subject repeats it, and a number when those
+ * repeat too.
  *
  * @param array<string, array<string, mixed>> $cases
  *
@@ -193,18 +194,30 @@ function displayNames(array $cases): array
     }
 
     $variants = [];
+    $repetitions = [];
 
     foreach ($cases as $case) {
         $subject = implode("\0", [$case['class'], $case['subject'], $case['set']]);
         $variants[$subject] = ($variants[$subject] ?? 0) + 1;
+        $repetitions[$subject . "\0" . $case['revs'] . "\0" . $case['warmup']][$case['repetition']] = true;
     }
 
     $names = [];
 
     foreach ($cases as $key => $case) {
         $class = count($classes[shortClass($case['class'])]) > 1 ? $case['class'] : shortClass($case['class']);
-        $repeated = $variants[implode("\0", [$case['class'], $case['subject'], $case['set']])] > 1;
-        $set = $case['set'] . ($repeated ? ' (revs ' . $case['revs'] . ', warmup ' . $case['warmup'] . ')' : '');
+        $subject = implode("\0", [$case['class'], $case['subject'], $case['set']]);
+        $set = $case['set'];
+
+        if ($variants[$subject] > 1) {
+            $set .= ' (revs ' . $case['revs'] . ', warmup ' . $case['warmup'] . ')';
+        }
+
+        // Variants that differ only in their number of iterations share revolutions and warmup, so they are numbered.
+        if (count($repetitions[$subject . "\0" . $case['revs'] . "\0" . $case['warmup']]) > 1) {
+            $set .= ' #' . $case['repetition'];
+        }
+
         $names[$key] = [
             '<code>' . escapeText($class, MAX_NAME_LENGTH) . '</code>',
             '<code>' . escapeText($case['subject'], MAX_NAME_LENGTH) . '</code>',
@@ -296,8 +309,9 @@ function readResults(string $file): array
                 $revs = $variant->getAttribute('revs');
                 $warmup = $variant->getAttribute('warmup');
 
-                // PHPBench builds one variant for each parameter set, number of revolutions and warmup, so these three
-                // identify it in both files; its position does not, because failed variants are removed from the base.
+                // PHPBench builds one variant for each parameter set, number of iterations, revolutions and warmup. The
+                // results keep no iteration count for a failed variant, so the set, revolutions and warmup identify a
+                // variant in both files, and its position only among the variants that share all three.
                 $identity = implode("\0", [$set, $revs, $warmup]);
                 $repetition = $repetitions[$identity] = ($repetitions[$identity] ?? 0) + 1;
                 $mode = $xpath->evaluate('string(stats/@mode)', $variant);
@@ -316,6 +330,7 @@ function readResults(string $file): array
                     'memory' => $memory,
                     'mode' => is_numeric($mode) ? (float) $mode : null,
                     'precision' => preg_match('/^\d+$/', $precision) === 1 ? min((int) $precision, 6) : 3,
+                    'repetition' => $repetition,
                     'revs' => $revs,
                     'set' => $set,
                     'subject' => $name,
