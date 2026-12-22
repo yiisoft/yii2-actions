@@ -120,31 +120,97 @@ function comparisonTable(array $base, array $head): string
         'Status',
     ];
     $names = displayNames($base + $head);
+    $unpaired = unpairedVariants($base, $head);
     $rows = [];
 
-    // The order of the head run, then the cases that only the base run has.
-    foreach ($head + $base as $key => $case) {
-        $before = $base[$key] ?? null;
-        $after = $head[$key] ?? null;
-        $status = $after === null ? ['missing at head'] : status($after);
+    // The order of the head run, then the cases that only the base run has or that are not compared.
+    foreach ($head as $key => $after) {
+        $before = isset($unpaired[variantIdentity($after)]) ? null : $base[$key] ?? null;
+        $status = status($after);
 
-        if ($before === null) {
+        if (isset($unpaired[variantIdentity($after)])) {
+            $status = $status === ['ok'] ? ['not compared'] : ['not compared', ...$status];
+        } elseif ($before === null) {
             $status = $status === ['ok'] ? ['new at head'] : ['new at head', ...$status];
         }
 
-        $rows[] = [
-            ...$names[$key],
-            formatTime($before),
-            formatTime($after),
-            change($before['mode'] ?? null, $after['mode'] ?? null),
-            formatMemory($before['memory'] ?? null),
-            formatMemory($after['memory'] ?? null),
-            change($before['memory'] ?? null, $after['memory'] ?? null),
-            implode(', ', $status),
-        ];
+        $rows[] = comparisonRow($names[$key], $before, $after, $status);
+    }
+
+    foreach ($base as $key => $before) {
+        if (isset($unpaired[variantIdentity($before)])) {
+            $rows[] = comparisonRow($names[$key], $before, null, ['not compared']);
+        } elseif (!isset($head[$key])) {
+            $rows[] = comparisonRow($names[$key], $before, null, ['missing at head']);
+        }
     }
 
     return table($header, $rows, 3);
+}
+
+/**
+ * @param array{string, string, string} $name
+ * @param array<string, mixed>|null $before
+ * @param array<string, mixed>|null $after
+ * @param non-empty-list<string> $status
+ *
+ * @return list<string>
+ */
+function comparisonRow(array $name, array|null $before, array|null $after, array $status): array
+{
+    return [
+        ...$name,
+        formatTime($before),
+        formatTime($after),
+        change($before['mode'] ?? null, $after['mode'] ?? null),
+        formatMemory($before['memory'] ?? null),
+        formatMemory($after['memory'] ?? null),
+        change($before['memory'] ?? null, $after['memory'] ?? null),
+        implode(', ', $status),
+    ];
+}
+
+/**
+ * The class, subject, parameter set, revolutions and warmup of a variant, which the variants of a subject that differ
+ * only in their number of iterations share.
+ *
+ * @param array<string, mixed> $case
+ */
+function variantIdentity(array $case): string
+{
+    return implode("\0", [$case['class'], $case['subject'], $case['set'], $case['revs'], $case['warmup']]);
+}
+
+/**
+ * The identities that both runs have with a different number of variants. Such variants differ only in their number
+ * of iterations, which the results do not keep for a failed variant, so their position does not say which base
+ * variant belongs to which head variant, and they are listed without a comparison.
+ *
+ * @param array<string, array<string, mixed>> $base
+ * @param array<string, array<string, mixed>> $head
+ *
+ * @return array<string, true>
+ */
+function unpairedVariants(array $base, array $head): array
+{
+    $counts = [];
+
+    foreach ([$base, $head] as $run => $cases) {
+        foreach ($cases as $case) {
+            $identity = variantIdentity($case);
+            $counts[$identity][$run] = ($counts[$identity][$run] ?? 0) + 1;
+        }
+    }
+
+    $unpaired = [];
+
+    foreach ($counts as $identity => $count) {
+        if (isset($count[0], $count[1]) && $count[0] !== $count[1]) {
+            $unpaired[$identity] = true;
+        }
+    }
+
+    return $unpaired;
 }
 
 /**
