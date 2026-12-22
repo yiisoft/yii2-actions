@@ -1,0 +1,185 @@
+permissions:
+  contents: read
+
+name: tally
+
+on:
+  workflow_call:
+    inputs:
+      artifact-name:
+        description: Name of the uploaded results artifact, suffixed with the PHP version and the runner OS; the `tally-` prefix matches the download command in the Tally report.
+        default: tally-results
+        required: false
+        type: string
+      artifact-retention-days:
+        description: Retention period in days for the uploaded results artifact.
+        default: 5
+        required: false
+        type: number
+      composer-command:
+        description: Composer command (install or update) to run.
+        default: update
+        required: false
+        type: string
+      composer-flags:
+        description: Additional composer flags
+        default: >-
+          --prefer-dist
+          --no-interaction
+          --no-progress
+          --optimize-autoloader
+          --ansi
+        required: false
+        type: string
+      composer-root-version:
+        description: Root package version to use (COMPOSER_ROOT_VERSION).
+        default:
+        required: false
+        type: string
+      composer-version:
+        description: Composer version to use.
+        default:
+        required: false
+        type: string
+      concurrency-group:
+        description: Concurrency group name.
+        default: ${{ github.workflow }}-${{ github.ref }}
+        required: false
+        type: string
+      enable-concurrency:
+        description: Enable concurrency.
+        default: true
+        required: false
+        type: boolean
+      extensions:
+        description: List of extensions to PHP; Tally needs `posix`.
+        default: posix
+        required: false
+        type: string
+      hook:
+        description: Command to run after the dependencies are installed, before the base commit is checked out.
+        default:
+        required: false
+        type: string
+      ignore-platform-reqs:
+        description: Whether to add --ignore-platform-reqs to composer command.
+        default: false
+        required: false
+        type: boolean
+      ignore-platform-reqs-php-version:
+        description: PHP versions as a JSON array string '["8.5"]' to add --ignore-platform-reqs to composer command.
+        default: '[]'
+        required: false
+        type: string
+      os:
+        description: Linux x86_64 or aarch64 OS runner as a JSON array string '["ubuntu-latest"]'; a fixed image such as '["ubuntu-24.04"]' keeps the counts of different runs comparable.
+        default: '["ubuntu-latest"]'
+        required: false
+        type: string
+      php-ini-values:
+        description: Initial values for PHP configuration.
+        default: date.timezone='UTC'
+        required: false
+        type: string
+      php-version:
+        description: PHP versions as a JSON array string '["8.5"]'; each version measures both commits in its own job.
+        default: '["8.5"]'
+        required: false
+        type: string
+      tally-additional-args:
+        description: Additional `tally run` arguments for both runs, separated by whitespace; each word is passed as one argument.
+        default: ""
+        required: false
+        type: string
+      tally-benchmark-paths:
+        description: Paths copied from the head commit onto the base commit before the base run, separated by whitespace; the configuration file is always copied.
+        default: benchmarks
+        required: false
+        type: string
+      tally-configuration:
+        description: Tally configuration file, passed with `--config`.
+        default: tally.php
+        required: false
+        type: string
+      tally-path:
+        description: Path to the Tally executable.
+        default: vendor/bin/tally
+        required: false
+        type: string
+      tools:
+        description: Tools to test, separated by comma.
+        default:
+        required: false
+        type: string
+
+    secrets:
+      AUTH_TOKEN:
+        description: GitHub token.
+        required: false
+
+jobs:
+  tally:
+    name: PHP ${{ matrix.php-version }}-${{ matrix.os }}
+    permissions:
+      contents: read
+
+    concurrency:
+      group: ${{ inputs.enable-concurrency && format('tally-{0}-{1}-{2}', matrix.os, matrix.php-version, inputs.concurrency-group) || format('tally-{0}-{1}-{2}-{3}', matrix.os, matrix.php-version, inputs.concurrency-group, github.run_id) }}
+      cancel-in-progress: ${{ inputs.enable-concurrency }}
+
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJson(inputs.os) }}
+        php-version: ${{ fromJson(inputs.php-version) }}
+
+    steps:
+
+      - name: Checkout.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Setup PHP Environment.
+        uses: yiisoft/yii2-actions/actions/php-setup@master
+        with:
+          auth-token: ${{ secrets.AUTH_TOKEN }}
+          composer-command: ${{ inputs.composer-command }}
+          composer-flags: ${{ inputs.composer-flags }}
+          composer-root-version: ${{ inputs.composer-root-version }}
+          composer-version: ${{ inputs.composer-version }}
+          coverage-driver: none
+          extensions: ${{ inputs.extensions }}
+          ignore-platform-reqs: ${{ inputs.ignore-platform-reqs }}
+          ignore-platform-reqs-php-version: ${{ inputs.ignore-platform-reqs-php-version }}
+          ini-values: ${{ inputs.php-ini-values }}
+          php-version: ${{ matrix.php-version }}
+          tools: ${{ inputs.tools }}
+
+      - name: Run hook.
+        if: inputs.hook != ''
+        run: bash -euo pipefail -c "$HOOK"
+        shell: bash
+        env:
+          HOOK: ${{ inputs.hook }}
+
+      - name: Run Tally on the base and head commits.
+        uses: yiisoft/yii2-actions/actions/tally@master
+        with:
+          additional-args: ${{ inputs.tally-additional-args }}
+          benchmark-paths: ${{ inputs.tally-benchmark-paths }}
+          configuration: ${{ inputs.tally-configuration }}
+          path: ${{ inputs.tally-path }}
+          results-path: ${{ runner.temp }}/tally
+
+      - name: Upload Tally results.
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          if-no-files-found: warn
+          name: ${{ format('{0}-{1}-{2}', inputs.artifact-name, matrix.php-version, matrix.os) }}
+          path: ${{ runner.temp }}/tally
+          retention-days: ${{ inputs.artifact-retention-days }}

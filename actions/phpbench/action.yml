@@ -1,0 +1,293 @@
+name: PHPBench Benchmark Runner.
+description: Run PHPBench benchmarks on the parent commit and on the checked out commit, and report the comparison.
+
+inputs:
+  additional-args:
+    description: Additional `phpbench run` arguments for both runs, separated by whitespace; each word is passed as one argument.
+    default: ""
+    required: false
+    type: string
+  assertions:
+    description: Assertions for the head run, one per line, each passed with `--assert`; they replace the assertions of the benchmarks, and empty keeps those.
+    default: |
+      mode(variant.time.avg) <= mode(baseline.time.avg) +/- 20%
+      mode(variant.mem.peak) <= mode(baseline.mem.peak) +/- 10%
+    required: false
+    type: string
+  benchmark-paths:
+    description: Paths copied from the checked out commit onto its parent before the base run, separated by whitespace; the configuration file is always copied.
+    default: benchmarks
+    required: false
+    type: string
+  configuration:
+    description: PHPBench configuration file, passed with `--config`.
+    default: phpbench.json
+    required: false
+    type: string
+  fail-on-assertion:
+    description: Whether a failed assertion fails the step; otherwise it is reported as a warning.
+    default: false
+    required: false
+    type: boolean
+  path:
+    description: Path to the PHPBench executable.
+    default: vendor/bin/phpbench
+    required: false
+    type: string
+  report:
+    description: PHPBench report of both runs, passed with `--report`; the head run adds the difference from the base run.
+    default: aggregate
+    required: false
+    type: string
+  results-path:
+    description: Directory that keeps the XML results of both runs and the head report; empty uses `$RUNNER_TEMP/phpbench`.
+    default: ""
+    required: false
+    type: string
+
+runs:
+  using: composite
+  steps:
+    - name: Check the PHPBench requirements.
+      shell: bash
+      env:
+        PATH_INPUT: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+
+        # Workflow command messages encode `%` as `%25`.
+        if [ ! -x "$PATH_INPUT" ]; then
+          echo "::error title=PHPBench not installed::${PATH_INPUT//\%/%25} was not found; add phpbench/phpbench to require-dev."
+          exit 1
+        fi
+
+    - name: Resolve the base commit.
+      id: commits
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        head=$(git rev-parse HEAD)
+        parent=""
+        base=""
+
+        # A shallow checkout hides the parent from `HEAD^1`, so the first parent is read from the headers of the commit
+        # object itself; its objects are present when the checkout fetched a depth of at least 2.
+        while IFS= read -r line && [ -n "$line" ]; do
+          if [[ "$line" == "parent "* ]]; then
+            parent="${line#parent }"
+            break
+          fi
+        done < <(git cat-file commit HEAD)
+
+        if [ -z "$parent" ]; then
+          echo "::notice title=No base commit::The head commit has no parent; PHPBench measures the head commit only."
+        elif ! git cat-file -e "$parent^{commit}" 2> /dev/null; then
+          echo "::notice title=No base commit::The parent commit was not fetched; check out with fetch-depth 2 to compare."
+        else
+          base="$parent"
+          echo "Base commit: $base. Head commit: $head."
+        fi
+
+        {
+          echo "base=$base"
+          echo "head=$head"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Remove the results of an earlier run.
+      shell: bash
+      env:
+        RESULTS_PATH: ${{ inputs.results-path }}
+      run: |
+        set -euo pipefail
+
+        results="${RESULTS_PATH:-$RUNNER_TEMP/phpbench}"
+
+        # A results path that is reused, by a later call in the same job or on a runner that keeps its files, would
+        # otherwise hand the baseline of the earlier run to this comparison.
+        rm -f -- "$results/base.xml" "$results/head.xml" "$results/report.txt"
+
+    - name: Check out the base commit with the head benchmarks.
+      shell: bash
+      if: steps.commits.outputs.base != ''
+      env:
+        BASE_SHA: ${{ steps.commits.outputs.base }}
+        BENCHMARK_PATHS: ${{ inputs.benchmark-paths }}
+        CONFIG_INPUT: ${{ inputs.configuration }}
+        HEAD_SHA: ${{ steps.commits.outputs.head }}
+      run: |
+        set -euo pipefail
+
+        # Paths are whitespace-separated; the configuration file is always copied.
+        read -r -a paths <<< "${BENCHMARK_PATHS//[$'\r\n']/ }"
+
+        # The configuration file is one path, also when its name has spaces.
+        paths+=("${CONFIG_INPUT:-phpbench.json}")
+
+        # Workflow command messages encode `%` as `%25`.
+        for path in "${paths[@]}"; do
+          if ! git cat-file -e "$HEAD_SHA:$path" 2> /dev/null; then
+            echo "::error title=Benchmark path not found::${path//\%/%25} does not exist in the head commit."
+            exit 1
+          fi
+        done
+
+        # The dependencies stay as installed for the head commit, so both runs use the same PHPBench and libraries.
+        git -c advice.detachedHead=false checkout --quiet --force --detach "$BASE_SHA"
+        git --literal-pathspecs restore --source="$HEAD_SHA" --worktree -- "${paths[@]}"
+
+        echo "Checked out $BASE_SHA with the benchmark paths of $HEAD_SHA."
+
+    - name: Run PHPBench on the base commit.
+      shell: bash
+      if: steps.commits.outputs.base != ''
+      env:
+        ADDITIONAL_ARGS: ${{ inputs.additional-args }}
+        CONFIG_INPUT: ${{ inputs.configuration }}
+        PATH_INPUT: ${{ inputs.path }}
+        REPORT_INPUT: ${{ inputs.report }}
+        RESULTS_PATH: ${{ inputs.results-path }}
+      run: |
+        set -euo pipefail
+
+        results="${RESULTS_PATH:-$RUNNER_TEMP/phpbench}"
+        mkdir -p "$results"
+
+        # The dumped results are the baseline of the head run; assertions cannot fail this run.
+        args=(
+          run
+          "--config=${CONFIG_INPUT:-phpbench.json}"
+          "--dump-file=$results/base.xml"
+          --no-ansi
+          --tolerate-failure
+        )
+
+        if [ -n "$REPORT_INPUT" ]; then
+          args+=("--report=$REPORT_INPUT")
+        fi
+
+        # Additional arguments are whitespace-separated; each word is passed as one argument.
+        if [ -n "$ADDITIONAL_ARGS" ]; then
+          read -r -a extra <<< "${ADDITIONAL_ARGS//[$'\r\n']/ }"
+
+          if [ "${#extra[@]}" -gt 0 ]; then
+            args+=("${extra[@]}")
+          fi
+        fi
+
+        status=0
+
+        "$PATH_INPUT" "${args[@]}" || status=$?
+
+        # Exit code 1 marks benchmarks that failed on the base commit, such as a benchmark of code the base commit does
+        # not have yet; the head run compares only what the base run measured.
+        if [ "$status" -eq 1 ]; then
+          echo "::warning title=PHPBench base run errors::Some benchmarks failed on the base commit; they have no baseline."
+        elif [ "$status" -ne 0 ]; then
+          echo "::error title=PHPBench base run failed::PHPBench exited with code $status on the base commit."
+          exit "$status"
+        fi
+
+        # A failed variant has no timings, and an assertion that reads them from the baseline aborts the head run, so
+        # failed variants, and subjects and benchmarks left empty, are removed from the baseline.
+        if [ -f "$results/base.xml" ]; then
+          php -r '
+            $document = new DOMDocument();
+
+            if (!$document->load($argv[1])) {
+                exit(1);
+            }
+
+            $xpath = new DOMXPath($document);
+
+            foreach (["//variant[errors]", "//subject[not(variant)]", "//benchmark[not(subject)]"] as $query) {
+                foreach (iterator_to_array($xpath->query($query)) as $node) {
+                    $node->parentNode->removeChild($node);
+                }
+            }
+
+            exit($document->save($argv[1]) === false ? 1 : 0);
+          ' "$results/base.xml"
+        fi
+
+    # Runs also after a failed base run, so later steps of the caller never see the base commit checked out.
+    - name: Check out the head commit.
+      shell: bash
+      if: ${{ always() && steps.commits.outputs.base != '' }}
+      env:
+        HEAD_SHA: ${{ steps.commits.outputs.head }}
+      run: git -c advice.detachedHead=false checkout --quiet --force --detach "$HEAD_SHA"
+
+    - name: Run PHPBench on the head commit.
+      shell: bash
+      env:
+        ADDITIONAL_ARGS: ${{ inputs.additional-args }}
+        ASSERTIONS: ${{ inputs.assertions }}
+        BASE_SHA: ${{ steps.commits.outputs.base }}
+        CONFIG_INPUT: ${{ inputs.configuration }}
+        FAIL_ON_ASSERTION: ${{ inputs.fail-on-assertion }}
+        HEAD_SHA: ${{ steps.commits.outputs.head }}
+        PATH_INPUT: ${{ inputs.path }}
+        REPORT_INPUT: ${{ inputs.report }}
+        RESULTS_PATH: ${{ inputs.results-path }}
+      run: |
+        set -euo pipefail
+
+        results="${RESULTS_PATH:-$RUNNER_TEMP/phpbench}"
+        mkdir -p "$results"
+
+        args=(run "--config=${CONFIG_INPUT:-phpbench.json}" "--dump-file=$results/head.xml" --no-ansi)
+
+        if [ -n "$REPORT_INPUT" ]; then
+          args+=("--report=$REPORT_INPUT")
+        fi
+
+        # The base run dumps its results only when it completes; without them there is no baseline to compare with.
+        if [ -f "$results/base.xml" ]; then
+          args+=("--file=$results/base.xml")
+        elif [ -n "$BASE_SHA" ]; then
+          echo "::warning title=No PHPBench baseline::The base run kept no results; the head commit is measured alone."
+        fi
+
+        # Each non-empty line is one assertion.
+        while IFS= read -r assertion; do
+          if [[ "$assertion" =~ [^[:space:]] ]]; then
+            args+=("--assert=$assertion")
+          fi
+        done <<< "$ASSERTIONS"
+
+        # Additional arguments are whitespace-separated; each word is passed as one argument.
+        if [ -n "$ADDITIONAL_ARGS" ]; then
+          read -r -a extra <<< "${ADDITIONAL_ARGS//[$'\r\n']/ }"
+
+          if [ "${#extra[@]}" -gt 0 ]; then
+            args+=("${extra[@]}")
+          fi
+        fi
+
+        status=0
+
+        "$PATH_INPUT" "${args[@]}" 2>&1 | tee "$results/report.txt" || status=$?
+
+        summary=0
+
+        # The table of both runs, the assertion outcome and the report, collapsed. The script prints only a complete
+        # section, so a failure leaves the job summary as it was.
+        php "$GITHUB_ACTION_PATH/summary.php" "$results" "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_STEP_SUMMARY" || summary=$?
+
+        if [ "$summary" -ne 0 ]; then
+          echo "::error title=PHPBench summary failed::The comparison could not be written to the job summary."
+        fi
+
+        # Exit code 2 means that an assertion failed; wall time on shared runners only reveals gross regressions.
+        if [ "$status" -eq 2 ] && [ "$FAIL_ON_ASSERTION" != "true" ]; then
+          echo "::warning title=PHPBench assertions failed::An assertion failed; see the report in the job summary."
+        elif [ "$status" -eq 2 ]; then
+          echo "::error title=PHPBench assertions failed::An assertion failed; see the report in the job summary."
+          exit "$status"
+        elif [ "$status" -ne 0 ]; then
+          echo "::error title=PHPBench head run failed::PHPBench exited with code $status on the head commit."
+          exit "$status"
+        fi
+
+        exit "$summary"

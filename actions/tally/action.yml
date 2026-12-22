@@ -1,0 +1,264 @@
+name: Tally Benchmark Runner.
+description: Run Tally benchmarks on the parent commit and on the checked out commit, and fail when a case regresses.
+
+inputs:
+  additional-args:
+    description: Additional `tally run` arguments for both runs, separated by whitespace; each word is passed as one argument.
+    default: ""
+    required: false
+    type: string
+  benchmark-paths:
+    description: Paths copied from the checked out commit onto its parent before the base run, separated by whitespace; the configuration file is always copied.
+    default: benchmarks
+    required: false
+    type: string
+  configuration:
+    description: Tally configuration file, passed with `--config`.
+    default: tally.php
+    required: false
+    type: string
+  path:
+    description: Path to the Tally executable.
+    default: vendor/bin/tally
+    required: false
+    type: string
+  results-path:
+    description: Directory that keeps the results of the base and head runs in its `base` and `head` subdirectories; empty uses `$RUNNER_TEMP/tally`.
+    default: ""
+    required: false
+    type: string
+
+runs:
+  using: composite
+  steps:
+    - name: Check the Tally requirements.
+      shell: bash
+      env:
+        PATH_INPUT: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+
+        case "$(uname -s)-$(uname -m)" in
+          Linux-x86_64 | Linux-aarch64) ;;
+          *)
+            echo "::error title=Unsupported runner::Tally runs only on Linux x86_64 and aarch64."
+            exit 1
+            ;;
+        esac
+
+        if ! php -r 'exit(extension_loaded("posix") ? 0 : 1);'; then
+          echo "::error title=POSIX extension missing::Tally needs the posix extension; add it to the PHP extensions."
+          exit 1
+        fi
+
+        # Workflow command messages encode `%` as `%25`.
+        if [ ! -x "$PATH_INPUT" ]; then
+          echo "::error title=Tally not installed::${PATH_INPUT//\%/%25} was not found; add phpstan/tally to require-dev."
+          exit 1
+        fi
+
+    - name: Resolve the base commit.
+      id: commits
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        head=$(git rev-parse HEAD)
+        parent=""
+        base=""
+
+        # A shallow checkout hides the parent from `HEAD^1`, so the first parent is read from the headers of the commit
+        # object itself; its objects are present when the checkout fetched a depth of at least 2.
+        while IFS= read -r line && [ -n "$line" ]; do
+          if [[ "$line" == "parent "* ]]; then
+            parent="${line#parent }"
+            break
+          fi
+        done < <(git cat-file commit HEAD)
+
+        if [ -z "$parent" ]; then
+          echo "::notice title=No base commit::The head commit has no parent; Tally measures the head commit only."
+        elif ! git cat-file -e "$parent^{commit}" 2> /dev/null; then
+          echo "::notice title=No base commit::The parent commit was not fetched; check out with fetch-depth 2 to compare."
+        else
+          base="$parent"
+          echo "Base commit: $base. Head commit: $head."
+        fi
+
+        {
+          echo "base=$base"
+          echo "head=$head"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Remove the results of an earlier run.
+      shell: bash
+      env:
+        RESULTS_PATH: ${{ inputs.results-path }}
+      run: |
+        set -euo pipefail
+
+        results="${RESULTS_PATH:-$RUNNER_TEMP/tally}"
+
+        # A results path that is reused, by a later call in the same job or on a runner that keeps its files, would
+        # otherwise add the cases of the earlier run to this comparison.
+        rm -rf -- "$results/base" "$results/head" "$results/report.txt"
+
+    - name: Check out the base commit with the head benchmarks.
+      shell: bash
+      if: steps.commits.outputs.base != ''
+      env:
+        BASE_SHA: ${{ steps.commits.outputs.base }}
+        BENCHMARK_PATHS: ${{ inputs.benchmark-paths }}
+        CONFIG_INPUT: ${{ inputs.configuration }}
+        HEAD_SHA: ${{ steps.commits.outputs.head }}
+      run: |
+        set -euo pipefail
+
+        # Paths are whitespace-separated; the configuration file is always copied.
+        read -r -a paths <<< "${BENCHMARK_PATHS//[$'\r\n']/ }"
+
+        # The configuration file is one path, also when its name has spaces.
+        paths+=("${CONFIG_INPUT:-tally.php}")
+
+        # Workflow command messages encode `%` as `%25`.
+        for path in "${paths[@]}"; do
+          if ! git cat-file -e "$HEAD_SHA:$path" 2> /dev/null; then
+            echo "::error title=Benchmark path not found::${path//\%/%25} does not exist in the head commit."
+            exit 1
+          fi
+        done
+
+        # The dependencies stay as installed for the head commit, so both runs use the same Tally and libraries.
+        git -c advice.detachedHead=false checkout --quiet --force --detach "$BASE_SHA"
+        git --literal-pathspecs restore --source="$HEAD_SHA" --worktree -- "${paths[@]}"
+
+        echo "Checked out $BASE_SHA with the benchmark paths of $HEAD_SHA."
+
+    - name: Run Tally on the base commit.
+      shell: bash
+      if: steps.commits.outputs.base != ''
+      env:
+        ADDITIONAL_ARGS: ${{ inputs.additional-args }}
+        CONFIG_INPUT: ${{ inputs.configuration }}
+        PATH_INPUT: ${{ inputs.path }}
+        RESULTS_PATH: ${{ inputs.results-path }}
+      run: |
+        set -euo pipefail
+
+        args=(run "--config=${CONFIG_INPUT:-tally.php}" "--output=${RESULTS_PATH:-$RUNNER_TEMP/tally}/base")
+
+        # Additional arguments are whitespace-separated; each word is passed as one argument.
+        if [ -n "$ADDITIONAL_ARGS" ]; then
+          read -r -a extra <<< "${ADDITIONAL_ARGS//[$'\r\n']/ }"
+
+          if [ "${#extra[@]}" -gt 0 ]; then
+            args+=("${extra[@]}")
+          fi
+        fi
+
+        status=0
+
+        # Without GITHUB_ACTIONS, the base run writes neither annotations nor the job summary.
+        env -u GITHUB_ACTIONS "$PATH_INPUT" "${args[@]}" || status=$?
+
+        # Exit code 1 marks cases that were slower than committed numbers or not measured, such as a benchmark of code
+        # the base commit does not have yet; those cases are new in the head run.
+        if [ "$status" -gt 1 ]; then
+          echo "::error title=Tally base run failed::Tally exited with code $status on the base commit."
+          exit "$status"
+        fi
+
+    # Runs also after a failed base run, so later steps of the caller never see the base commit checked out.
+    - name: Check out the head commit.
+      shell: bash
+      if: ${{ always() && steps.commits.outputs.base != '' }}
+      env:
+        HEAD_SHA: ${{ steps.commits.outputs.head }}
+      run: git -c advice.detachedHead=false checkout --quiet --force --detach "$HEAD_SHA"
+
+    - name: Use the base results as the expected numbers.
+      id: accept
+      shell: bash
+      if: steps.commits.outputs.base != ''
+      env:
+        CONFIG_INPUT: ${{ inputs.configuration }}
+        PATH_INPUT: ${{ inputs.path }}
+        RESULTS_PATH: ${{ inputs.results-path }}
+      run: |
+        set -euo pipefail
+
+        results="${RESULTS_PATH:-$RUNNER_TEMP/tally}/base"
+
+        if [ ! -d "$results" ]; then
+          echo "::warning title=No base results::Tally kept no results for the base commit; every case is new."
+          exit 0
+        fi
+
+        # Rewrites the expected numbers in the checked out benchmark files only; nothing is committed.
+        "$PATH_INPUT" accept "--config=${CONFIG_INPUT:-tally.php}" "$results"
+
+    - name: Run Tally on the head commit.
+      shell: bash
+      env:
+        ADDITIONAL_ARGS: ${{ inputs.additional-args }}
+        CONFIG_INPUT: ${{ inputs.configuration }}
+        PATH_INPUT: ${{ inputs.path }}
+        RESULTS_PATH: ${{ inputs.results-path }}
+      run: |
+        set -euo pipefail
+
+        results="${RESULTS_PATH:-$RUNNER_TEMP/tally}"
+        mkdir -p "$results"
+
+        args=(run "--config=${CONFIG_INPUT:-tally.php}" "--output=$results/head")
+
+        # Additional arguments are whitespace-separated; each word is passed as one argument.
+        if [ -n "$ADDITIONAL_ARGS" ]; then
+          read -r -a extra <<< "${ADDITIONAL_ARGS//[$'\r\n']/ }"
+
+          if [ "${#extra[@]}" -gt 0 ]; then
+            args+=("${extra[@]}")
+          fi
+        fi
+
+        # In GitHub Actions, Tally writes the comparison to the job summary and annotates the changed benchmarks. The
+        # console report is kept for the next step, which reads the allowed difference from it.
+        "$PATH_INPUT" "${args[@]}" 2>&1 | tee "$results/report.txt"
+
+    # `tally accept` rewrote the expected numbers in the benchmark files; later steps of the caller get the committed
+    # ones back, also when the head run failed.
+    - name: Restore the benchmark files of the head commit.
+      shell: bash
+      if: ${{ always() && (steps.accept.outcome == 'success' || steps.accept.outcome == 'failure') }}
+      env:
+        BENCHMARK_PATHS: ${{ inputs.benchmark-paths }}
+        CONFIG_INPUT: ${{ inputs.configuration }}
+        HEAD_SHA: ${{ steps.commits.outputs.head }}
+      run: |
+        set -euo pipefail
+
+        read -r -a paths <<< "${BENCHMARK_PATHS//[$'\r\n']/ }"
+
+        # The configuration file is one path, also when its name has spaces.
+        paths+=("${CONFIG_INPUT:-tally.php}")
+
+        git --literal-pathspecs restore --source="$HEAD_SHA" --worktree -- "${paths[@]}"
+
+    - name: Write the base and head counts to the job summary.
+      shell: bash
+      if: ${{ !cancelled() && steps.commits.outputs.head != '' }}
+      env:
+        BASE_SHA: ${{ steps.commits.outputs.base }}
+        HEAD_SHA: ${{ steps.commits.outputs.head }}
+        RESULTS_PATH: ${{ inputs.results-path }}
+      run: |
+        set -euo pipefail
+
+        results="${RESULTS_PATH:-$RUNNER_TEMP/tally}"
+
+        # A step of its own, so the table is written also when a run failed, within its own 1 MiB of job summary. The
+        # script prints only a complete table, so a failure leaves the job summary as it was.
+        if ! php "$GITHUB_ACTION_PATH/summary.php" "$results" "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"; then
+          echo "::error title=Tally summary failed::The base and head counts could not be written to the job summary."
+          exit 1
+        fi
