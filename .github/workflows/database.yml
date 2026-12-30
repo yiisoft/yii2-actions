@@ -196,12 +196,16 @@ jobs:
         ports:
           - ${{ format('{0}:{0}', inputs.database-port) }}
         env: ${{ fromJson(inputs.database-env) }}
+        # --tmpfs keeps the database in memory, as tests reload the SQL fixture all the time.
+        # PGDATA is set, because PostgreSQL 18+ images use a different data directory than older ones.
         options: >-
           --name=database
           --health-cmd="${{ inputs.database-health-cmd }}"
           --health-interval=10s
           --health-timeout=5s
           --health-retries=${{ inputs.database-health-retries }}
+          ${{ inputs.database-type == 'mysql' && '--tmpfs /var/lib/mysql' || '' }}
+          ${{ inputs.database-type == 'pgsql' && '--tmpfs /pgdata --env PGDATA=/pgdata/data' || '' }}
 
     steps:
 
