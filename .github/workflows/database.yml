@@ -202,6 +202,8 @@ jobs:
           --health-interval=10s
           --health-timeout=5s
           --health-retries=${{ inputs.database-health-retries }}
+          ${{ inputs.database-type == 'mysql' && '--tmpfs /var/lib/mysql' || '' }}
+          ${{ inputs.database-type == 'pgsql' && '--tmpfs /pgdata --env PGDATA=/pgdata/data' || '' }}
 
     steps:
 
