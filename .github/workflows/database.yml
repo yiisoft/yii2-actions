@@ -196,6 +196,8 @@ jobs:
         ports:
           - ${{ format('{0}:{0}', inputs.database-port) }}
         env: ${{ fromJson(inputs.database-env) }}
+        # --tmpfs keeps the database in memory, as tests reload the SQL fixture all the time.
+        # PGDATA is set, because PostgreSQL 18+ images use a different data directory than older ones.
         options: >-
           --name=database
           --health-cmd="${{ inputs.database-health-cmd }}"
